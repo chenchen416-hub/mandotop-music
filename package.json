@@ -1,0 +1,25 @@
+{
+  "name": "mandotop-music",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "华语拾光 · 近20年华语乐坛 Top (iOS PWA 音乐播放器)",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/build.mjs",
+    "preview": "node scripts/dev.mjs --preview",
+    "daemon": "node scripts/watchdog.mjs",
+    "export-cloud": "node scripts/export-cloud-bundle.mjs",
+    "upload-cloud": "node scripts/upload-cloud-s3.mjs",
+    "test": "node scripts/run-tests.mjs",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

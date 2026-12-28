@@ -1,0 +1,27 @@
+{
+  "name": "华语拾光 · 近20年华语乐坛 Top",
+  "short_name": "华语拾光",
+  "description": "精选 2006–2026 华语乐坛 Top 金曲，支持云端静态曲库、Navidrome / Subsonic / Jellyfin 私有音乐库与离线缓存。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0b10",
+  "theme_color": "#0b0b10",
+  "lang": "zh-CN",
+  "categories": ["music", "entertainment"],
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
