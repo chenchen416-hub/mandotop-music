@@ -90,18 +90,32 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (!url.href.startsWith(BASE_URL)) return;
 
-  // Navigation requests: network first with offline index.html fallback
+  // Navigation requests: fast network race (1.8s timeout) with instant offline shell fallback
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(SHELL_CACHE).then((cache) => cache.put(INDEX_URL, copy));
-          }
-          return res;
-        })
-        .catch(() => caches.match(INDEX_URL)),
+      (async () => {
+        const cache = await caches.open(SHELL_CACHE);
+        const cached = await cache.match(INDEX_URL);
+        const netPromise = fetch(request)
+          .then((res) => {
+            if (res.ok) {
+              cache.put(INDEX_URL, res.clone());
+            }
+            return res;
+          })
+          .catch(() => null);
+
+        if (!cached) {
+          const fresh = await netPromise;
+          return fresh || new Response('Offline', { status: 503 });
+        }
+
+        const timeoutPromise = new Promise((resolve) =>
+          setTimeout(() => resolve(null), 1800),
+        );
+        const winner = await Promise.race([netPromise, timeoutPromise]);
+        return winner || cached;
+      })(),
     );
     return;
   }

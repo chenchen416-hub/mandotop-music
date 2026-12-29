@@ -13,6 +13,7 @@ import { parseAudioFileName } from '../services/offlineStore';
 import {
   normalizeCloudBaseUrl,
   parseCloudManifest,
+  requiresBlobAudioFetch,
   resolveCloudAssetUrl,
 } from '../services/cloudLibrary';
 import { parseListen1Backup } from '../utils/listen1Import';
@@ -298,5 +299,24 @@ describe('Cloud Static Library (R2 / OSS / COS)', () => {
     const qhc = mergedTopTracks.find((t) => t.title === '青花瓷');
     assert.equal(qhc?.cloudStreamUrl, 'https://pub-demo.r2.dev/audio/pc-test01.m4a');
     assert.equal(qhc?.cloudLyricsUrl, 'https://pub-demo.r2.dev/lyrics/pc-test01.lrc');
+  });
+
+  it('detects domestic COS/OSS default domains requiring CORS Blob audio playback', () => {
+    assert.equal(
+      requiresBlobAudioFetch('https://mandotop-1250000000.cos.ap-guangzhou.myqcloud.com/audio/a.m4a'),
+      true,
+    );
+    assert.equal(
+      requiresBlobAudioFetch('https://mandotop.oss-cn-hangzhou.aliyuncs.com/audio/a.m4a'),
+      true,
+    );
+    assert.equal(
+      requiresBlobAudioFetch('https://music.example.com/audio/a.m4a'),
+      false,
+    );
+    assert.equal(
+      requiresBlobAudioFetch('https://mandotop-music.pages.dev/cloud/audio/a.m4a'),
+      false,
+    );
   });
 });

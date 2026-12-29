@@ -23,6 +23,7 @@ import {
   fetchCloudLibrary,
   fetchCloudLyrics,
   normalizeCloudBaseUrl,
+  requiresBlobAudioFetch,
 } from '../services/cloudLibrary';
 import {
   enrichTrackFromITunes,
@@ -51,10 +52,15 @@ import { parseListen1Backup } from '../utils/listen1Import';
 const STORAGE_SERVER_KEY = 'mandotop_server_config_v1';
 const STORAGE_CLOUD_KEY = 'mandotop_cloud_library_v1';
 const STORAGE_CLOUD_CACHE_KEY = 'mandotop_cloud_tracks_cache_v1';
+const STORAGE_CLOUD_DEFAULT_KEY = 'mandotop_cloud_default_url_v1';
 const STORAGE_FAV_KEY = 'mandotop_favorites_v1';
 const STORAGE_PLAYLISTS_KEY = 'mandotop_user_playlists_v1';
 const STORAGE_IMPORTED_TRACKS_KEY = 'mandotop_imported_tracks_v1';
 const STORAGE_FULL_ONLY_KEY = 'mandotop_full_only_v1';
+
+// 1-frame silent WAV used only to unlock iOS Safari persistent <audio> inside a user gesture before async Blob fetch
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 const BUILD_DEFAULT_CLOUD_URL =
   typeof import.meta !== 'undefined' &&
@@ -234,6 +240,24 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         // Ignore invalid query cloud param
       }
     }
+    // If the deployed build updated its default cloud library URL (e.g. migrated from pages.dev to Tencent COS / Aliyun OSS),
+    // automatically adopt the new default when the user was still pointing at the old built-in default.
+    if (typeof window !== 'undefined' && BUILD_DEFAULT_CLOUD_URL) {
+      const prevBuiltDefault = localStorage.getItem(STORAGE_CLOUD_DEFAULT_KEY) || '';
+      if (prevBuiltDefault !== BUILD_DEFAULT_CLOUD_URL) {
+        localStorage.setItem(STORAGE_CLOUD_DEFAULT_KEY, BUILD_DEFAULT_CLOUD_URL);
+        if (!saved.baseUrl || saved.baseUrl === prevBuiltDefault) {
+          const nextCfg: CloudLibraryConfig = {
+            enabled: true,
+            baseUrl: BUILD_DEFAULT_CLOUD_URL,
+            accessToken: '',
+          };
+          localStorage.setItem(STORAGE_CLOUD_KEY, JSON.stringify(nextCfg));
+          localStorage.removeItem(STORAGE_CLOUD_CACHE_KEY);
+          return nextCfg;
+        }
+      }
+    }
     return {
       ...DEFAULT_CLOUD_CONFIG,
       ...saved,
@@ -315,6 +339,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeBlobUrlRef = useRef<string | null>(null);
+  const audioUnlockedRef = useRef(false);
+  const cloudAudioAbortRef = useRef<AbortController | null>(null);
+  const cloudBlobCacheRef = useRef<Map<string, Blob>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const playRequestIdRef = useRef(0);
   const shouldKeepPlayingRef = useRef(false);
@@ -762,10 +789,60 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         URL.revokeObjectURL(activeBlobUrlRef.current);
         activeBlobUrlRef.current = null;
       }
+      if (cloudAudioAbortRef.current) {
+        cloudAudioAbortRef.current.abort();
+        cloudAudioAbortRef.current = null;
+      }
+
+      const fetchCloudTrackAsBlobUrl = async (url: string): Promise<string> => {
+        const cached = cloudBlobCacheRef.current.get(url);
+        if (cached) {
+          const blobUrl = URL.createObjectURL(cached);
+          activeBlobUrlRef.current = blobUrl;
+          return blobUrl;
+        }
+        // Unlock persistent <audio> inside the user-gesture turn before async network download on iOS Safari
+        if (!audioUnlockedRef.current && audio.paused && !audio.src) {
+          try {
+            audio.src = SILENT_WAV_DATA_URI;
+            await audio.play().catch(() => {});
+            audio.pause();
+            audioUnlockedRef.current = true;
+          } catch {
+            // Ignore unlock error; play() below will still run
+          }
+        }
+        const controller = new AbortController();
+        cloudAudioAbortRef.current = controller;
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const rawBuf = await res.arrayBuffer();
+        const lower = url.toLowerCase();
+        const mime = lower.includes('.mp3')
+          ? 'audio/mpeg'
+          : lower.includes('.flac')
+            ? 'audio/flac'
+            : lower.includes('.wav')
+              ? 'audio/wav'
+              : 'audio/mp4';
+        const blob = new Blob([rawBuf], { type: mime });
+        // Keep a tiny 4-track in-memory LRU cache to avoid redundant mobile downloads
+        if (cloudBlobCacheRef.current.size >= 4) {
+          const oldestKey = cloudBlobCacheRef.current.keys().next().value;
+          if (oldestKey) cloudBlobCacheRef.current.delete(oldestKey);
+        }
+        cloudBlobCacheRef.current.set(url, blob);
+        const blobUrl = URL.createObjectURL(blob);
+        activeBlobUrlRef.current = blobUrl;
+        return blobUrl;
+      };
 
       try {
         let resolvedUrl = '';
         let modeLabel = '';
+        let usedCloudBlobFallback = false;
 
         // 1. Offline IndexedDB blob (local import or cached full track)
         const offlineRecord = await getOfflineAudio(track.id).catch(() => null);
@@ -790,9 +867,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           modeLabel = `${serverLabel} · ${qualityLabel}`;
           void reportServerScrobble(serverConfig, track.serverTrackId);
         } else if (track.cloudStreamUrl) {
-          // 3. Cloud 24/7 static music library (Cloudflare R2 / OSS / COS / Nginx)
-          resolvedUrl = track.cloudStreamUrl;
-          modeLabel = `云端曲库 · ${track.serverFormat || 'AAC 256k'}`;
+          // 3. Cloud 24/7 static music library (Tencent COS / Aliyun OSS / Cloudflare R2 / Pages)
+          if (requiresBlobAudioFetch(track.cloudStreamUrl)) {
+            setPlaybackModeLabel('云端直连 · 加载中...');
+            resolvedUrl = await fetchCloudTrackAsBlobUrl(track.cloudStreamUrl);
+            if (reqId !== playRequestIdRef.current) return;
+            usedCloudBlobFallback = true;
+            modeLabel = `国内云曲库 · ${track.serverFormat || 'AAC 192K'}`;
+          } else {
+            resolvedUrl = track.cloudStreamUrl;
+            modeLabel = `云端曲库 · ${track.serverFormat || 'AAC 256k'}`;
+          }
         } else if (track.pcTrackId) {
           // 4. Built-in Windows PC local music folder full stream (Range 206)
           resolvedUrl = `/api/pc-stream/${encodeURIComponent(track.pcTrackId)}`;
@@ -832,7 +917,27 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         setPlaybackModeLabel(modeLabel);
         audio.src = resolvedUrl;
         audio.load();
-        await audio.play();
+        try {
+          await audio.play();
+          audioUnlockedRef.current = true;
+        } catch (playErr) {
+          // If direct streaming on a cloud URL fails (e.g. strict Content-Disposition header), retry once via CORS Blob
+          if (track.cloudStreamUrl && !usedCloudBlobFallback && reqId === playRequestIdRef.current) {
+            const msg = playErr instanceof Error ? playErr.message : '';
+            if (!/notallowed|gesture/i.test(msg)) {
+              const fallbackBlobUrl = await fetchCloudTrackAsBlobUrl(track.cloudStreamUrl);
+              if (reqId !== playRequestIdRef.current) return;
+              audio.src = fallbackBlobUrl;
+              audio.load();
+              await audio.play();
+              audioUnlockedRef.current = true;
+            } else {
+              throw playErr;
+            }
+          } else {
+            throw playErr;
+          }
+        }
         if (reqId !== playRequestIdRef.current) return;
         setIsPlaying(true);
         setIsLoadingAudio(false);

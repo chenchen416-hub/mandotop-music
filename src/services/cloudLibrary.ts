@@ -51,6 +51,21 @@ export function normalizeCloudBaseUrl(rawUrl: string): string {
 }
 
 /**
+ * Domestic object storage default domains (Tencent COS / Aliyun OSS created since 2024)
+ * force `Content-Disposition: attachment`, which blocks direct HTML5 <audio> playback on iOS Safari.
+ * Fetching the file via CORS Fetch API into a local audio/mp4 Blob bypasses that restriction cleanly
+ * without requiring a custom domain or ICP filing.
+ */
+export function requiresBlobAudioFetch(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host.endsWith('.myqcloud.com') || host.endsWith('.aliyuncs.com');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Resolves a relative manifest asset path (e.g. "audio/pc-abc.m4a") against the cloud base URL.
  */
 export function resolveCloudAssetUrl(

@@ -37,21 +37,56 @@ const endpointRaw = (process.env.S3_ENDPOINT || '').trim().replace(/\/+$/, '');
 const bucket = (process.env.S3_BUCKET || '').trim();
 const accessKeyId = (process.env.S3_ACCESS_KEY_ID || '').trim();
 const secretAccessKey = (process.env.S3_SECRET_ACCESS_KEY || '').trim();
-const region = (process.env.S3_REGION || 'auto').trim();
 const keyPrefix = (process.env.S3_PREFIX || '').trim().replace(/^\/+|\/+$/g, '');
-const publicUrl = (process.env.CLOUD_PUBLIC_URL || '').trim().replace(/\/+$/, '');
 
 if (!endpointRaw || !bucket || !accessKeyId || !secretAccessKey) {
   console.error('❌ 缺少云存储上传配置，请在项目根目录创建 .env.cloud 文件（或设置环境变量）：\n');
-  console.error('S3_ENDPOINT=https://<你的Cloudflare账户ID>.r2.cloudflarestorage.com');
+  console.error('# 腾讯云 COS 示例:');
+  console.error('S3_ENDPOINT=https://cos.ap-guangzhou.myqcloud.com');
+  console.error('S3_BUCKET=mandotop-125xxxxxxxx');
+  console.error('S3_ACCESS_KEY_ID=<腾讯云 SecretId>');
+  console.error('S3_SECRET_ACCESS_KEY=<腾讯云 SecretKey>');
+  console.error('S3_REGION=ap-guangzhou\n');
+  console.error('# 阿里云 OSS 示例:');
+  console.error('S3_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com');
   console.error('S3_BUCKET=mandotop-music');
-  console.error('S3_ACCESS_KEY_ID=<你的AccessKeyID>');
-  console.error('S3_SECRET_ACCESS_KEY=<你的SecretAccessKey>');
+  console.error('S3_ACCESS_KEY_ID=<阿里云 AccessKey ID>');
+  console.error('S3_SECRET_ACCESS_KEY=<阿里云 AccessKey Secret>\n');
+  console.error('# Cloudflare R2 示例:');
+  console.error('S3_ENDPOINT=https://<账户ID>.r2.cloudflarestorage.com');
+  console.error('S3_BUCKET=mandotop-music');
+  console.error('S3_ACCESS_KEY_ID=<R2 AccessKeyID>');
+  console.error('S3_SECRET_ACCESS_KEY=<R2 SecretAccessKey>');
   console.error('S3_REGION=auto');
   console.error('CLOUD_PUBLIC_URL=https://pub-xxxxxxxx.r2.dev\n');
-  console.error('详细获取步骤见项目根目录 CLOUD_DEPLOY_GUIDE.md');
   process.exit(1);
 }
+
+const endpointParsed = new URL(endpointRaw);
+const endpointHostLower = endpointParsed.host.toLowerCase();
+const isAliyunOss = endpointHostLower.endsWith('.aliyuncs.com');
+const isTencentCos = endpointHostLower.endsWith('.myqcloud.com');
+
+// Auto-infer Tencent COS region (e.g. cos.ap-guangzhou.myqcloud.com -> ap-guangzhou) if omitted
+const cosRegionMatch = endpointHostLower.match(/(?:^|\.)cos\.([a-z0-9-]+)\.myqcloud\.com$/);
+const region = (process.env.S3_REGION || (cosRegionMatch ? cosRegionMatch[1] : 'auto')).trim();
+
+// Tencent COS & Aliyun OSS require Virtual-Hosted-Style (bucket.endpoint/key); R2 uses Path-Style
+const useVirtualHost =
+  isAliyunOss ||
+  isTencentCos ||
+  String(process.env.S3_VIRTUAL_HOST || '').toLowerCase() === 'true';
+
+const virtualHost = endpointHostLower.startsWith(`${bucket.toLowerCase()}.`)
+  ? endpointParsed.host
+  : `${bucket}.${endpointParsed.host}`;
+
+const publicUrl = (
+  process.env.CLOUD_PUBLIC_URL ||
+  (useVirtualHost ? `${endpointParsed.protocol}//${virtualHost}` : '')
+)
+  .trim()
+  .replace(/\/+$/, '');
 
 if (!fs.existsSync(bundleDir) || !fs.existsSync(path.join(bundleDir, 'library.json'))) {
   console.error(`❌ 未找到 ${bundleDir}/library.json，请先运行 npm run export-cloud 生成便携曲库包。`);
@@ -87,10 +122,35 @@ function encodeS3Path(key) {
 }
 
 function buildSignedRequest(method, key, body, extraHeaders = {}) {
-  const endpoint = new URL(endpointRaw);
   const fullKey = keyPrefix ? `${keyPrefix}/${key}` : key;
-  const canonicalUri = `/${encodeURIComponent(bucket)}/${encodeS3Path(fullKey)}`;
-  const url = `${endpoint.origin}${canonicalUri}`;
+  const encodedKey = encodeS3Path(fullKey);
+
+  // Aliyun OSS native V1 HMAC-SHA1 signature (virtual-hosted-style, universally supported across all OSS regions)
+  if (isAliyunOss) {
+    const url = `${endpointParsed.protocol}//${virtualHost}/${encodedKey}`;
+    const dateStr = new Date().toUTCString();
+    const contentType = extraHeaders['content-type'] || '';
+    const canonicalResource = `/${bucket}/${fullKey}`;
+    const stringToSign = `${method}\n\n${contentType}\n${dateStr}\n${canonicalResource}`;
+    const sig = crypto
+      .createHmac('sha1', secretAccessKey)
+      .update(stringToSign, 'utf8')
+      .digest('base64');
+
+    const fetchHeaders = {
+      Date: dateStr,
+      Authorization: `OSS ${accessKeyId}:${sig}`,
+      ...extraHeaders,
+    };
+    return { url, fetchHeaders };
+  }
+
+  // Standard AWS Signature V4 (supports Tencent COS Virtual-Hosted-Style & Cloudflare R2 / S3 Path-Style)
+  const host = useVirtualHost ? virtualHost : endpointParsed.host;
+  const canonicalUri = useVirtualHost
+    ? `/${encodedKey}`
+    : `/${encodeURIComponent(bucket)}/${encodedKey}`;
+  const url = `${endpointParsed.protocol}//${host}${canonicalUri}`;
 
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
@@ -98,7 +158,7 @@ function buildSignedRequest(method, key, body, extraHeaders = {}) {
   const payloadHash = body ? sha256Hex(body) : sha256Hex('');
 
   const headers = {
-    host: endpoint.host,
+    host,
     'x-amz-content-sha256': payloadHash,
     'x-amz-date': amzDate,
     ...extraHeaders,
@@ -202,21 +262,37 @@ async function uploadOne(item, index) {
   const cacheControl = isManifest
     ? 'no-cache, max-age=0'
     : 'public, max-age=31536000, immutable';
-  const putReq = buildSignedRequest('PUT', item.rel, buf, {
+  const putHeaders = {
     'content-type': contentType,
     'cache-control': cacheControl,
-  });
-
-  const res = await fetch(putReq.url, {
-    method: 'PUT',
-    headers: putReq.fetchHeaders,
-    body: buf,
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`HTTP ${res.status} ${errText.slice(0, 180)}`);
+  };
+  if (ext === '.m4a' || ext === '.mp3' || ext === '.flac' || ext === '.wav') {
+    putHeaders['content-disposition'] = 'inline';
   }
+
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const putReq = buildSignedRequest('PUT', item.rel, buf, putHeaders);
+      const res = await fetch(putReq.url, {
+        method: 'PUT',
+        headers: putReq.fetchHeaders,
+        body: buf,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status} ${errText.slice(0, 180)}`);
+      }
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, attempt * 1500));
+      }
+    }
+  }
+  if (lastErr) throw lastErr;
 
   uploaded += 1;
   const kb = (item.size / 1024).toFixed(0);
